@@ -404,11 +404,16 @@ public class FlutterBluetoothBasicPlugin implements FlutterPlugin, MethodCallHan
      * Reconnect to recycle the last connected object to avoid memory leaks
      */
     private boolean disconnect() {
-
-        if (DeviceConnFactoryManager.getDeviceConnFactoryManagers()[id] != null && DeviceConnFactoryManager.getDeviceConnFactoryManagers()[id].mPort != null) {
-            DeviceConnFactoryManager.getDeviceConnFactoryManagers()[id].reader.cancel();
-            DeviceConnFactoryManager.getDeviceConnFactoryManagers()[id].mPort.closePort();
-            DeviceConnFactoryManager.getDeviceConnFactoryManagers()[id].mPort = null;
+        DeviceConnFactoryManager manager = DeviceConnFactoryManager.getDeviceConnFactoryManagers()[id];
+        if (manager != null && manager.mPort != null) {
+            // reader is null while openPort() is still opening the port on the
+            // serial thread pool; cancelling it blindly here crashed with a
+            // NullPointerException when disconnect() raced with connect().
+            if (manager.reader != null) {
+                manager.reader.cancel();
+            }
+            manager.mPort.closePort();
+            manager.mPort = null;
         }
         return true;
     }
@@ -430,19 +435,43 @@ public class FlutterBluetoothBasicPlugin implements FlutterPlugin, MethodCallHan
             threadPool = ThreadPool.getInstantiation();
             threadPool.addSerialTask(() -> {
                 try {
+                    DeviceConnFactoryManager manager = DeviceConnFactoryManager.getDeviceConnFactoryManagers()[id];
+                    if (manager == null || manager.mPort == null) {
+                        replyOnMainThread(() -> result.error("not_connected", "Printer port is not open", null));
+                        return;
+                    }
+
                     Vector<Byte> vectorData = new Vector<>();
                     for (int i = 0; i < bytes.size(); ++i) {
                         Integer val = bytes.get(i);
                         vectorData.add(Byte.valueOf(Integer.toString(val > 127 ? val - 256 : val)));
                     }
 
-                    DeviceConnFactoryManager.getDeviceConnFactoryManagers()[id].sendDataImmediately(vectorData);
+                    // sendDataImmediately() reports whether the write actually
+                    // reached the port, so a failed write can be surfaced to
+                    // Dart instead of being reported as a silent success.
+                    boolean success = manager.sendDataImmediately(vectorData);
+                    if (success) {
+                        replyOnMainThread(() -> result.success(true));
+                    } else {
+                        replyOnMainThread(() -> result.error("write_failed", "Failed to write data to printer", null));
+                    }
                 } catch (Exception e) {
-                    result.error("write_failed", e.getMessage(), null);
+                    replyOnMainThread(() -> result.error("write_failed", e.getMessage(), null));
                 }
             });
         } else {
             result.error("bytes_empty", "Bytes param is empty", null);
+        }
+    }
+
+    // MethodChannel.Result must be completed on the main thread; the write
+    // task above runs on the serial worker thread.
+    private void replyOnMainThread(Runnable reply) {
+        if (activity != null) {
+            activity.runOnUiThread(reply);
+        } else {
+            reply.run();
         }
     }
 
@@ -475,15 +504,36 @@ public class FlutterBluetoothBasicPlugin implements FlutterPlugin, MethodCallHan
                     final String action = intent.getAction();
                     Log.d(TAG, "stateStreamHandler, current action: " + action);
 
+                    if (sink == null) {
+                        return;
+                    }
+
                     if (BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
                         threadPool = null;
                         sink.success(intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1));
                     } else if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
-                        sink.success(1);
+                        if (isConnectedPrinter(intent)) {
+                            sink.success(1);
+                        }
                     } else if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
-                        threadPool = null;
-                        sink.success(0);
+                        if (isConnectedPrinter(intent)) {
+                            threadPool = null;
+                            sink.success(0);
+                        }
                     }
+                }
+
+                // ACL broadcasts fire for every Bluetooth peripheral (headsets,
+                // watches, ...). Only forward events for the printer we are
+                // actually connected to, otherwise unrelated devices flip the
+                // printer connection state.
+                private boolean isConnectedPrinter(Intent intent) {
+                    BluetoothDevice device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                    DeviceConnFactoryManager manager = DeviceConnFactoryManager.getDeviceConnFactoryManagers()[id];
+                    if (device == null || device.getAddress() == null || manager == null) {
+                        return false;
+                    }
+                    return device.getAddress().equals(manager.getMacAddress());
                 }
             };
 

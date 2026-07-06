@@ -178,13 +178,13 @@ class BluetoothManager {
 
   Future<dynamic> destroy() => _channel.invokeMethod('destroy');
 
-  Future<dynamic> writeData(List<int> bytes) {
+  Future<dynamic> writeData(List<int> bytes) async {
     Map<String, Object> args = Map();
     args['bytes'] = bytes;
     args['length'] = bytes.length;
 
-    _channel.invokeMethod('writeData', args);
-
-    return Future.value(true);
+    // Await the platform call so write failures (closed port, IO error)
+    // surface as PlatformException instead of being silently dropped.
+    return await _channel.invokeMethod('writeData', args);
   }
 }

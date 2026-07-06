@@ -378,17 +378,18 @@ public class DeviceConnFactoryManager {
         }
     }
 
-    public void sendDataImmediately(final Vector<Byte> data) {
+    public boolean sendDataImmediately(final Vector<Byte> data) {
         if (this.mPort == null) {
-            return;
+            return false;
         }
         try {
             this.mPort.writeDataImmediately(data, 0, data.size());
+            return true;
         } catch (Exception e) {
             // Abort Send
             mHandler.obtainMessage(Constant.abnormal_Disconnection).sendToTarget();
             e.printStackTrace();
-
+            return false;
         }
     }
     public void sendByteDataImmediately(final byte [] data) {
