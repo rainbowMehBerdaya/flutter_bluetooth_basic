@@ -64,7 +64,12 @@ public class FlutterBluetoothBasicPlugin implements FlutterPlugin, MethodCallHan
     private BluetoothAdapter bluetoothAdapter;
     private ActivityPluginBinding activityPluginBinding;
 
-    private Result pendingResult;
+    // A system dialog (Bluetooth enable / runtime permission) answers through a single
+    // callback, but Dart can ask again before the first answer arrives (double tap, two
+    // screens). Keep every waiting caller so all of them are completed, and so a result
+    // that arrives with nobody waiting (e.g. after process death) is ignored, not an NPE.
+    private final List<Result> pendingEnableResults = new ArrayList<>();
+    private final List<Result> pendingPermissionResults = new ArrayList<>();
 
     private boolean supportBluetoothLE;
 
@@ -136,18 +141,20 @@ public class FlutterBluetoothBasicPlugin implements FlutterPlugin, MethodCallHan
                             ContextCompat.checkSelfPermission(activity,
                                     Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
 
-                        ActivityCompat.requestPermissions(
-                                activity,
-                                new String[]{
-                                        Manifest.permission.ACCESS_COARSE_LOCATION,
-                                        Manifest.permission.BLUETOOTH_SCAN,
-                                        Manifest.permission.BLUETOOTH_CONNECT,
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                },
-                                REQUEST_COARSE_LOCATION_PERMISSIONS
-                        );
-
-                        pendingResult = result;
+                        final boolean requestNeeded = pendingPermissionResults.isEmpty();
+                        pendingPermissionResults.add(result);
+                        if (requestNeeded) {
+                            ActivityCompat.requestPermissions(
+                                    activity,
+                                    new String[]{
+                                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                                            Manifest.permission.BLUETOOTH_SCAN,
+                                            Manifest.permission.BLUETOOTH_CONNECT,
+                                            Manifest.permission.ACCESS_FINE_LOCATION,
+                                    },
+                                    REQUEST_COARSE_LOCATION_PERMISSIONS
+                            );
+                        }
                         break;
                     }
                 } else {
@@ -158,17 +165,19 @@ public class FlutterBluetoothBasicPlugin implements FlutterPlugin, MethodCallHan
                             ContextCompat.checkSelfPermission(activity,
                                     Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
 
-                        ActivityCompat.requestPermissions(
-                                activity,
-                                new String[]{
-                                        Manifest.permission.ACCESS_COARSE_LOCATION,
-                                        Manifest.permission.BLUETOOTH_ADMIN,
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                },
-                                REQUEST_COARSE_LOCATION_PERMISSIONS
-                        );
-
-                        pendingResult = result;
+                        final boolean requestNeeded = pendingPermissionResults.isEmpty();
+                        pendingPermissionResults.add(result);
+                        if (requestNeeded) {
+                            ActivityCompat.requestPermissions(
+                                    activity,
+                                    new String[]{
+                                            Manifest.permission.ACCESS_COARSE_LOCATION,
+                                            Manifest.permission.BLUETOOTH_ADMIN,
+                                            Manifest.permission.ACCESS_FINE_LOCATION,
+                                    },
+                                    REQUEST_COARSE_LOCATION_PERMISSIONS
+                            );
+                        }
                         break;
                     }
                 }
@@ -176,9 +185,20 @@ public class FlutterBluetoothBasicPlugin implements FlutterPlugin, MethodCallHan
                 break;
             case "enableBluetooth":
                 if (!bluetoothAdapter.isEnabled()) {
-                    Intent enableBtIntent1 = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
-                    activity.startActivityForResult(enableBtIntent1, REQUEST_ENABLE_BLUETOOTH, null);
-                    pendingResult = result;
+                    final boolean startNeeded = pendingEnableResults.isEmpty();
+                    pendingEnableResults.add(result);
+                    if (startNeeded) {
+                        try {
+                            Intent enableBtIntent1 = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
+                            activity.startActivityForResult(enableBtIntent1, REQUEST_ENABLE_BLUETOOTH, null);
+                        } catch (RuntimeException e) {
+                            final List<Result> failed = new ArrayList<>(pendingEnableResults);
+                            pendingEnableResults.clear();
+                            for (Result r : failed) {
+                                r.error("bluetooth_enable_failed", e.getMessage(), null);
+                            }
+                        }
+                    }
                     break;
                 }
                 result.success(true);
@@ -207,15 +227,16 @@ public class FlutterBluetoothBasicPlugin implements FlutterPlugin, MethodCallHan
     @Override
     public boolean onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == REQUEST_ENABLE_BLUETOOTH) {
-            if (resultCode == Activity.RESULT_OK) {
-                pendingResult.success(true);
-                pendingResult = null;
-                return true;
-            } else {
-                pendingResult.error("bluetooth_disable", "User did NOT enabled Bluetooth", null);
-                pendingResult = null;
-                return true;
+            final List<Result> waiting = new ArrayList<>(pendingEnableResults);
+            pendingEnableResults.clear();
+            for (Result r : waiting) {
+                if (resultCode == Activity.RESULT_OK) {
+                    r.success(true);
+                } else {
+                    r.error("bluetooth_disable", "User did NOT enabled Bluetooth", null);
+                }
             }
+            return true;
         }
         return false;
     }
@@ -478,12 +499,16 @@ public class FlutterBluetoothBasicPlugin implements FlutterPlugin, MethodCallHan
     @Override
     public boolean onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         if (requestCode == REQUEST_COARSE_LOCATION_PERMISSIONS) {
-            if (grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                pendingResult.success(true);
-                pendingResult = null;
-            } else {
-                pendingResult.error("no_permissions", "This app requires location permissions for scanning", null);
-                pendingResult = null;
+            final boolean granted = grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            final List<Result> waiting = new ArrayList<>(pendingPermissionResults);
+            pendingPermissionResults.clear();
+            for (Result r : waiting) {
+                if (granted) {
+                    r.success(true);
+                } else {
+                    r.error("no_permissions", "This app requires location permissions for scanning", null);
+                }
             }
             return true;
         }
